@@ -38,16 +38,17 @@ public class RaceBotClient implements ClientModInitializer {
     static final double MAX_DIST = 40;                // jak daleko "patrzy" po torze
     static final double LOOK_AHEAD = 30;              // dalej niz to nie liczy sie przy wyborze kierunku
     static final double SAFE_SIDE = 2.5;              // luz od bandy (ponizej tego lekko odpycha od sciany)
-    static final double WALL_PUSH = 12;               // jak mocno odpychac od bandy (stopnie)
+    static final double WALL_PUSH = 6;                // jak mocno odpychac od bandy (stopnie)
+    static final double CENTER_GAIN = 4;              // jak mocno trzymac srodek toru (stopnie)
     static final double LOBBY_RADIUS = 25;            // blisko spawnu = koniec wyscigu
     static final boolean USE_ITEMS = true;            // uzywaj przedmiotow (Shift)
     static final boolean SHOW_SPEED = true;           // pokazuj predkosc nad paskiem (bloki/s)
 
     // sterowanie lodka (zwykle nie trzeba ruszac)
-    static final double STEER_DEADZONE = 3.0;         // martwa strefa skretu (stopnie) - mniej = ostrzej, wiecej = plynniej
-    static final double MAX_TURN_RATE = 4.0;          // max szybkosc obrotu lodki (stopnie na tick)
-    static final double AIM_SMOOTH = 0.4;             // wygladzanie kierunku (0..1, mniej = plynniej)
-    static final double TURN_LEAD = 0.8;              // jak mocno "wyprzedzac" zakret przy duzej predkosci
+    static final double STEER_DEADZONE = 2.0;         // martwa strefa skretu (stopnie) - mniej = ostrzej, wiecej = plynniej
+    static final double MAX_TURN_RATE = 6.0;          // max szybkosc obrotu lodki (stopnie na tick)
+    static final double AIM_SMOOTH = 0.6;             // wygladzanie kierunku (0..1, mniej = plynniej)
+    static final double TURN_LEAD = 1.0;              // jak mocno "wyprzedzac" zakret przy duzej predkosci
     // =======================================================
 
     enum State { JOIN, DRIVE, FINISH }
@@ -242,7 +243,7 @@ public class RaceBotClient implements ClientModInitializer {
         // trzymanie srodka toru + lekkie odpychanie od bandy
         double room = (d[11] + d[12]) - (d[0] + d[1]);        // > 0 = wiecej miejsca z prawej
         double denom = d[11] + d[12] + d[0] + d[1] + 1;
-        double center = clamp(room / denom, -1, 1) * 10;
+        double center = clamp(room / denom, -1, 1) * CENTER_GAIN;
         if (Math.min(d[11], d[12]) < SAFE_SIDE) center -= WALL_PUSH;
         if (Math.min(d[0], d[1]) < SAFE_SIDE) center += WALL_PUSH;
         want += center;

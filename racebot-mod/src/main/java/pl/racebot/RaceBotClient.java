@@ -32,7 +32,7 @@ import java.text.Normalizer;
 public class RaceBotClient implements ClientModInitializer {
 
     // ===================== USTAWIENIA =====================
-    static final String NPC_TEXT = "wyścigi łódek";   // napis nad NPC
+    static final String NPC_TEXT = "Wyścigi łódek";   // napis nad NPC
     static final String PRIZE_TEXT = "skarpet";       // fragment nazwy nagrody
     static final int START_DELAY = 100;               // ticki po wejsciu na serwer (100 = 5 s)
     static final double MAX_DIST = 40;                // jak daleko "patrzy" po torze

@@ -36,14 +36,25 @@ public class RaceBotClient implements ClientModInitializer {
     static final String PRIZE_TEXT = "skarpet";       // fragment nazwy nagrody
     static final int START_DELAY = 100;               // ticki po wejsciu na serwer (100 = 5 s)
     static final double MAX_DIST = 40;                // jak daleko "patrzy" po torze
-    static final double SAFE_SIDE = 2.5;              // luz od bandy
+    static final double LOOK_AHEAD = 30;              // dalej niz to nie liczy sie przy wyborze kierunku
+    static final double SAFE_SIDE = 2.5;              // luz od bandy (ponizej tego lekko odpycha od sciany)
+    static final double WALL_PUSH = 12;               // jak mocno odpychac od bandy (stopnie)
     static final double LOBBY_RADIUS = 25;            // blisko spawnu = koniec wyscigu
     static final boolean USE_ITEMS = true;            // uzywaj przedmiotow (Shift)
+    static final boolean SHOW_SPEED = true;           // pokazuj predkosc nad paskiem (bloki/s)
+
+    // sterowanie lodka (zwykle nie trzeba ruszac)
+    static final double STEER_DEADZONE = 3.0;         // martwa strefa skretu (stopnie) - mniej = ostrzej, wiecej = plynniej
+    static final double MAX_TURN_RATE = 4.0;          // max szybkosc obrotu lodki (stopnie na tick)
+    static final double AIM_SMOOTH = 0.4;             // wygladzanie kierunku (0..1, mniej = plynniej)
+    static final double TURN_LEAD = 0.8;              // jak mocno "wyprzedzac" zakret przy duzej predkosci
     // =======================================================
 
     enum State { JOIN, DRIVE, FINISH }
 
-    private static final int[] ANGLES = {-90, -70, -50, -30, -15, 0, 15, 30, 50, 70, 90};
+    // promienie wzgledem kursu lodki; indeksy: 0,1 = lewa banda, 11,12 = prawa banda, 6 = prosto
+    private static final int[] ANGLES = {-90, -70, -50, -35, -20, -10, 0, 10, 20, 35, 50, 70, 90};
+    private static final double[] SIDE_SAMPLES = {-0.55, 0.0, 0.55};   // lodka ma ~1.4 bloku szerokosci
 
     private KeyBinding toggleKey;
     private boolean enabled = true;
@@ -55,10 +66,13 @@ public class RaceBotClient implements ClientModInitializer {
     // JOIN
     private int clickCd = 0, clicks = 0, noteCd = 0;
     // DRIVE
-    private boolean leftLobby = false;
-    private int noBoat = 0, stuckTicks = 0, reverseTicks = 0, itemCd = 0, sneakTicks = 0;
+    private boolean leftLobby = false, hasMoved = false, iceMode = true, haveYaw = false, aimInit = false, haveMem = false;
+    private int noBoat = 0, stuckTicks = 0, stuckCount = 0, reverseTicks = 0, reverseDir = 1, itemCd = 0, sneakTicks = 0, hudCd = 0;
     private Vec3d lastBoatPos = null;
-    private double speed = 0;
+    private double speed = 0;        // bloki na sekunde (wygladzone)
+    private double lastYaw = 0, yawRate = 0;   // obrot lodki w stopniach na tick
+    private double aimAbs = 0;       // wygladzony kierunek jazdy (absolutny yaw)
+    private double memYaw = 0;       // zapamietany kierunek trasy (zeby nie jechac pod prad)
     // FINISH
     private int finishTicks = 0;
 
@@ -155,8 +169,9 @@ public class RaceBotClient implements ClientModInitializer {
 
     // ===================== DRIVE: jazda po lodzie =====================
     private void resetDrive() {
-        leftLobby = false; noBoat = 0; stuckTicks = 0; reverseTicks = 0;
-        itemCd = 40; sneakTicks = 0; lastBoatPos = null; speed = 0;
+        leftLobby = false; hasMoved = false; haveYaw = false; aimInit = false; haveMem = false;
+        noBoat = 0; stuckTicks = 0; stuckCount = 0; reverseTicks = 0;
+        itemCd = 40; sneakTicks = 0; lastBoatPos = null; speed = 0; yawRate = 0; hudCd = 0;
     }
 
     private void drive(MinecraftClient mc, ClientPlayerEntity p, ClientWorld w) {
@@ -175,10 +190,114 @@ public class RaceBotClient implements ClientModInitializer {
         }
         noBoat = 0;
 
+        // ---------- predkosc, obrot i kurs lodki ----------
         Vec3d pos = boat.getPos();
-        if (lastBoatPos != null) speed = speed * 0.7 + pos.distanceTo(lastBoatPos) * 20 * 0.3;
+        double dx = 0, dz = 0;
+        if (lastBoatPos != null) { dx = pos.x - lastBoatPos.x; dz = pos.z - lastBoatPos.z; }
         lastBoatPos = pos;
-        float yaw = boat.getYaw();
+        double hs = Math.hypot(dx, dz);                       // bloki na tick
+        speed = speed * 0.6 + hs * 20 * 0.4;                  // bloki na sekunde
+        if (speed > 1.5) hasMoved = true;
+
+        double yaw = boat.getYaw();
+        yawRate = haveYaw ? wrap(yaw - lastYaw) : 0;
+        lastYaw = yaw;
+        haveYaw = true;
+
+        // na lodzie lodka slizga sie: kierunek ruchu (kurs) != kierunek dziobu.
+        // Im szybciej jedziemy, tym bardziej patrzymy w strone kursu.
+        double fx = -Math.sin(Math.toRadians(yaw)), fz = Math.cos(Math.toRadians(yaw));
+        double wCourse = 0, ref = yaw;
+        double courseYaw = yaw;
+        if (hs > 0.08 && dx * fx + dz * fz > 0) {
+            courseYaw = Math.toDegrees(Math.atan2(-dx, dz));
+            double diff = wrap(courseYaw - yaw);
+            if (Math.abs(diff) < 100) {
+                wCourse = Math.min(1.0, (hs - 0.08) / 0.25);
+                ref = yaw + wCourse * diff;
+            }
+        }
+        // zapamietaj kierunek trasy (gdy jedziemy szybko), zeby po obrocie nie jechac pod prad
+        if (speed > 8 && wCourse > 0.5) {
+            if (!haveMem) { memYaw = courseYaw; haveMem = true; }
+            else memYaw += wrap(courseYaw - memYaw) * 0.03;
+        }
+
+        // ---------- promienie po torze ----------
+        iceMode = overIce(w, pos);
+        double[] d = new double[ANGLES.length];
+        for (int i = 0; i < ANGLES.length; i++) d[i] = castRay(w, pos, ref + ANGLES[i]);
+
+        // kierunek: tam, gdzie najwiecej miejsca (stopnie wzgledem kursu)
+        double sum = 0, wsum = 0;
+        for (int i = 0; i < ANGLES.length; i++) {
+            if (Math.abs(ANGLES[i]) >= 90) continue;
+            double dc = Math.min(d[i], LOOK_AHEAD);
+            double wt = dc * dc * dc;
+            sum += ANGLES[i] * wt;
+            wsum += wt;
+        }
+        double want = wsum > 1e-6 ? sum / wsum : 0;
+
+        // trzymanie srodka toru + lekkie odpychanie od bandy
+        double room = (d[11] + d[12]) - (d[0] + d[1]);        // > 0 = wiecej miejsca z prawej
+        double denom = d[11] + d[12] + d[0] + d[1] + 1;
+        double center = clamp(room / denom, -1, 1) * 10;
+        if (Math.min(d[11], d[12]) < SAFE_SIDE) center -= WALL_PUSH;
+        if (Math.min(d[0], d[1]) < SAFE_SIDE) center += WALL_PUSH;
+        want += center;
+
+        // lodka obrocona pod prad -> zawracaj w strone zapamietanego kierunku trasy
+        if (haveMem && Math.abs(wrap(memYaw - ref)) > 100) {
+            double t = wrap(memYaw - ref);
+            if (Math.abs(t) > 170) t = room >= 0 ? 85 : -85;
+            want = clamp(t, -85, 85);
+        }
+
+        // wygladzanie (w ukladzie absolutnym, zeby obrot lodki nie psul filtra)
+        double wantAbs = ref + want;
+        if (!aimInit) { aimAbs = wantAbs; aimInit = true; }
+        else aimAbs += wrap(wantAbs - aimAbs) * AIM_SMOOTH;
+
+        // ---------- klawisze: zawsze do przodu, skret regulatorem ----------
+        boolean fwd = true, back = false, right = false, left = false;
+
+        if (reverseTicks > 0) {
+            // krotkie wyjscie ze zablokowania: cofnij i obroc dziob w strone wolnego miejsca
+            reverseTicks--;
+            fwd = false;
+            back = true;
+            right = reverseDir > 0 && yawRate < 3.0;
+            left = reverseDir < 0 && yawRate > -3.0;
+            if (reverseTicks == 0) aimInit = false;
+        } else {
+            // wykrywanie zablokowania (dopiero gdy lodka juz kiedys ruszyla - nie w odliczaniu)
+            if (hasMoved && speed < 0.5) stuckTicks++; else stuckTicks = 0;
+            if (speed > 4) stuckCount = 0;
+            if (stuckTicks > 30) {
+                stuckTicks = 0;
+                reverseTicks = 12 + 6 * Math.min(stuckCount, 3);
+                stuckCount++;
+                double rr = d[9] + d[10] + d[11] + d[12];
+                double rl = d[0] + d[1] + d[2] + d[3];
+                reverseDir = rr >= rl ? 1 : -1;
+                if (stuckCount >= 3 && stuckCount % 2 == 1) reverseDir = -reverseDir;
+            }
+
+            // docelowy kierunek dziobu: przy duzej predkosci kreci "z wyprzedzeniem"
+            double rel = wrap(aimAbs - ref);
+            double headTarget = clamp(rel * (1.0 + TURN_LEAD * wCourse), -85, 85);
+            double e = wrap(ref + headTarget - yaw);          // > 0 = trzeba skrecic w prawo
+            // lodka na lodzie dlugo sie obraca - uwzgledniamy droge "hamowania" obrotu
+            double pred = e - yawRate * Math.abs(yawRate) / 2.0;
+            if (pred > STEER_DEADZONE && yawRate < MAX_TURN_RATE) right = true;
+            else if (pred < -STEER_DEADZONE && yawRate > -MAX_TURN_RATE) left = true;
+        }
+
+        o.forwardKey.setPressed(fwd);
+        o.backKey.setPressed(back);
+        o.rightKey.setPressed(right);
+        o.leftKey.setPressed(left);
 
         // uzywanie przedmiotow pod Shift
         if (USE_ITEMS) {
@@ -189,44 +308,10 @@ public class RaceBotClient implements ClientModInitializer {
             }
         }
 
-        // promienie: dodatni kat = w prawo (yaw rosnie zgodnie z ruchem wskazowek)
-        double[] d = new double[ANGLES.length];
-        for (int i = 0; i < ANGLES.length; i++) d[i] = castRay(w, pos, yaw + ANGLES[i]);
-        double d90 = d[10], d70 = d[9], dm90 = d[0], dm70 = d[1];
-
-        // kierunek: tam, gdzie najwiecej miejsca
-        double sum = 0, wsum = 0;
-        for (int i = 0; i < ANGLES.length; i++) {
-            if (Math.abs(ANGLES[i]) >= 90) continue;
-            double wt = d[i] * d[i] * d[i];
-            sum += Math.toRadians(ANGLES[i]) * wt;
-            wsum += wt;
+        if (SHOW_SPEED && --hudCd <= 0) {
+            hudCd = 10;
+            p.sendMessage(Text.literal("RaceBot: " + Math.round(speed) + " bl/s"), true);
         }
-        double target = wsum > 0 ? sum / wsum : 0;
-
-        // trzymanie srodka toru
-        double centering = ((d90 + d70) - (dm90 + dm70)) / (2 * MAX_DIST) * 0.9;
-        if (Math.min(d90, d70) < SAFE_SIDE) centering -= 0.5;     // banda z prawej -> w lewo
-        if (Math.min(dm90, dm70) < SAFE_SIDE) centering += 0.5;   // banda z lewej -> w prawo
-
-        double steer = target + centering;
-
-        // gaz / hamowanie
-        double front = Math.min(d[5], Math.min(d[4], d[6]));
-        double brakeDist = 3 + speed * 0.35;
-        int forward = 1;
-        if (front < brakeDist && Math.abs(steer) > 0.35) forward = -1;
-        else if (front < brakeDist * 0.6) forward = 0;
-
-        // zablokowanie -> cofanie
-        if (speed < 0.3 && reverseTicks == 0) stuckTicks++; else if (speed >= 0.3) stuckTicks = 0;
-        if (stuckTicks > 30) { reverseTicks = 25; stuckTicks = 0; }
-        if (reverseTicks > 0) { reverseTicks--; forward = -1; steer = -steer; }
-
-        o.rightKey.setPressed(steer > 0.06);
-        o.leftKey.setPressed(steer < -0.06);
-        o.forwardKey.setPressed(forward > 0);
-        o.backKey.setPressed(forward < 0);
     }
 
     private boolean hasUsableItem(ClientPlayerEntity p) {
@@ -243,17 +328,29 @@ public class RaceBotClient implements ClientModInitializer {
         return b == Blocks.ICE || b == Blocks.PACKED_ICE || b == Blocks.BLUE_ICE || b == Blocks.FROSTED_ICE;
     }
 
+    // banda = dowolny blok z kolizja na wysokosci lodki (lodka ma tylko ~0.56 bloku wysokosci)
     private boolean wall(ClientWorld w, BlockPos pos) {
-        BlockState s = w.getBlockState(pos);
-        return !isIce(s) && !s.getCollisionShape(w, pos).isEmpty();
+        return !w.getBlockState(pos).getCollisionShape(w, pos).isEmpty();
     }
 
-    // punkt jest torem tylko gdy pod lodka jest lod i nie ma przeszkody
-    private boolean onTrack(ClientWorld w, double x, double y, double z) {
-        int bx = (int) Math.floor(x), bz = (int) Math.floor(z), by = (int) Math.floor(y + 0.05);
-        BlockPos at = new BlockPos(bx, by, bz);
-        if (wall(w, at) || wall(w, at.up())) return false;
+    private boolean hasFloor(ClientWorld w, BlockPos bp) {
+        BlockState s = w.getBlockState(bp);
+        return !s.getCollisionShape(w, bp).isEmpty() || !s.getFluidState().isEmpty();
+    }
+
+    private boolean overIce(ClientWorld w, Vec3d pos) {
+        BlockPos at = new BlockPos((int) Math.floor(pos.x), (int) Math.floor(pos.y + 0.15), (int) Math.floor(pos.z));
         return isIce(w.getBlockState(at.down())) || isIce(w.getBlockState(at.down(2)));
+    }
+
+    // punkt jest torem tylko gdy nie ma bandy, a pod spodem jest lod
+    // (jesli lodka nie stoi na lodzie - dowolna podloga)
+    private boolean onTrack(ClientWorld w, double x, double y, double z) {
+        int bx = (int) Math.floor(x), bz = (int) Math.floor(z), by = (int) Math.floor(y + 0.15);
+        BlockPos at = new BlockPos(bx, by, bz);
+        if (wall(w, at)) return false;
+        if (iceMode) return isIce(w.getBlockState(at.down())) || isIce(w.getBlockState(at.down(2)));
+        return hasFloor(w, at.down()) || hasFloor(w, at.down(2));
     }
 
     // promien o szerokosci lodki (3 punkty), zwraca odleglosc do konca toru / bandy
@@ -262,7 +359,7 @@ public class RaceBotClient implements ClientModInitializer {
         double fx = -Math.sin(r), fz = Math.cos(r);
         double px = -fz, pz = fx;
         for (double dist = 1; dist <= MAX_DIST; dist += 1.0) {
-            for (double s : new double[]{-1.0, 0, 1.0}) {
+            for (double s : SIDE_SAMPLES) {
                 if (!onTrack(w, pos.x + fx * dist + px * s, pos.y, pos.z + fz * dist + pz * s)) return dist - 1;
             }
         }
@@ -352,6 +449,17 @@ public class RaceBotClient implements ClientModInitializer {
         if (noteCd > 0) return;
         noteCd = 100;
         p.sendMessage(Text.literal("RaceBot: " + msg), true);
+    }
+
+    private static double wrap(double a) {
+        a %= 360.0;
+        if (a >= 180.0) a -= 360.0;
+        if (a < -180.0) a += 360.0;
+        return a;
+    }
+
+    private static double clamp(double v, double lo, double hi) {
+        return Math.max(lo, Math.min(hi, v));
     }
 
     private static String norm(String s) {
